@@ -151,3 +151,57 @@ def test_load_explains_what_does_not_fit(model_dir):
 
 
 # ---------------------------------------------------------------- check
+
+
+_THREADS_MEET = """
+import sys, threading
+import memopro, torch, transformers
+from safetensors import safe_open
+
+original = transformers.PreTrainedModel.from_pretrained.__func__
+
+
+def from_pretrained(cls, path, *args, **kw):  # transformers' loader threads, all at once
+    f = safe_open(f"{path}/model.safetensors", framework="pt", device="mps")
+    slices, go = [f.get_slice("transformer.ln_f.bias") for _ in range(16)], []
+
+    def read(s):
+        while not go:
+            pass
+        s[...]
+
+    threads = [threading.Thread(target=read, args=(s,)) for s in slices]
+    sys.setswitchinterval(1e-6)
+    [t.start() for t in threads]
+    go.append(1)
+    [t.join() for t in threads]
+    sys.setswitchinterval(0.005)
+    return original(cls, path, *args, **kw)
+
+
+transformers.PreTrainedModel.from_pretrained = classmethod(from_pretrained)
+m = memopro.load(sys.argv[1], budget="1GB")
+print(next(m.parameters()).device.type, hasattr(m, "memopro_weights"))
+"""
+
+
+def test_threads_reading_the_first_weights_on_mps_do_not_deadlock(tmp_path):
+    """0400: safetensors 0.8 waits for its first MPS read while holding the GIL, so two of
+    transformers' loader threads arriving together stopped `memopro.load` for good. In a fresh
+    process, for only its first read can hang; the threads met in 9 of 10 runs without the fix."""
+    import subprocess
+    import sys
+
+    from memopro.env._torch import mps_usable
+
+    if not mps_usable():
+        pytest.skip("needs a usable Apple GPU")
+    helpers.gpt2().save_pretrained(tmp_path)
+    out = subprocess.run(  # a deadlock ends in TimeoutExpired
+        [sys.executable, "-c", _THREADS_MEET, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=40,
+        check=False,
+    )
+    assert out.stdout.split() == ["mps", "False"], out.stderr  # as stored, straight to the GPU

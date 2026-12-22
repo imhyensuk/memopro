@@ -16,6 +16,7 @@ from memopro._errors import BudgetExceeded, InvalidArgument
 from memopro._units import format_size
 from memopro.access._common import setup
 from memopro.access._info import ModelInfo, model_info
+from memopro.env._torch import first_mps_read
 from memopro.orchestrator.apply import fail_open
 from memopro.orchestrator.candidates import (
     Configuration,
@@ -193,6 +194,8 @@ def load(
 
     model_id, revision = _snapshot(model_id, revision)
     rep = report()
+    if ctx.device == "mps":
+        fail_open("load.first_mps_read", first_mps_read)
     for cfg in usable:
         kwargs = from_pretrained_kwargs(cfg, ctx) | from_pretrained
         outcome = fail_open(f"load.{cfg.name}", _attempt, cls, model_id, revision, kwargs, None)

@@ -19,6 +19,11 @@ All notable changes are recorded here. The research log (`docs/research/`) holds
   its own module's forward now gets the real weight, however the code reaches it, instead of
   computing with an empty one without an error.
 
+### Fixed: `load` could stop for good on Apple GPUs (0400)
+- `memopro.load` of a model that fits an Apple GPU could hang without an error: safetensors 0.8.0
+  deadlocks when two of transformers' loader threads make the process's first read on MPS at the
+  same moment. memopro now makes that first read itself, from one thread, before loading.
+
 ### Faster: training steps (0397, 0398)
 - The output head runs once per piece of the loss instead of twice, and on CUDA it is copied to
   the GPU once per step. Before, every piece copied it again in its forward, recomputation and
