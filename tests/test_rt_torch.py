@@ -267,8 +267,8 @@ def test_checkpointing_needs_a_streamed_model():
         rtt.enable_checkpointing(torch.nn.Linear(2, 2))
 
 
-def _tiny_qwen(path, seed, vocab=8000, hidden=256, layers=4):
-    """A small Qwen2 in bfloat16 (about 12 MB, tied embeddings) whose layers int4 can take."""
+def _tiny_qwen(path, seed, vocab=8000, hidden=256, layers=4, tied=True):
+    """A small Qwen2 in bfloat16 (about 12 MB with tied embeddings) whose layers int4 can take."""
     torch.manual_seed(seed)
     cfg = transformers.Qwen2Config(
         hidden_size=hidden,
@@ -278,7 +278,7 @@ def _tiny_qwen(path, seed, vocab=8000, hidden=256, layers=4):
         num_key_value_heads=2,
         vocab_size=vocab,
         max_position_embeddings=256,
-        tie_word_embeddings=True,
+        tie_word_embeddings=tied,
     )
     model = transformers.Qwen2ForCausalLM(cfg).to(torch.bfloat16)
     model.save_pretrained(path, safe_serialization=True)
@@ -605,6 +605,130 @@ def test_copy_path_trains_like_weights_in_place(tmp_path):
         s = m.memopro_runtime.stats()
         assert s["pinned_bytes"] == 0 and s["peak_used"] <= m.memopro_runtime.limit
     assert losses[0] == losses[1] and len(losses[0]) > 1
+
+
+def _word_tokenizer():
+    """w0..w7999, for the 8,000-row vocabulary of `_tiny_qwen`."""
+    tokenizers = pytest.importorskip("tokenizers")
+    core = tokenizers.Tokenizer(
+        tokenizers.models.WordLevel({f"w{i}": i for i in range(8000)}, unk_token="w0")
+    )
+    core.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+    return transformers.PreTrainedTokenizerFast(tokenizer_object=core, eos_token="w1")
+
+
+@pytest.mark.parametrize("checkpointing", [True, False])
+def test_a_training_step_copies_the_head_once_and_a_layer_twice(
+    tmp_path, monkeypatch, checkpointing
+):
+    """0398: on the copy path (CUDA) every loss chunk copied an uncached output head again in its
+    forward, recomputation and backward (Qwen2.5-7B on a T4: 131 of 134 GB per step), and a
+    layer's backward copied again what its recomputation had just copied. Forced on the CPU with
+    no GPU cache: one copy of the head per step however many chunks, one of a layer's weight for
+    the forward and one for the recomputation and backward together. Without checkpointing the
+    backward copies it itself: the graph must not keep every layer's copy meanwhile."""
+    pytest.importorskip("peft")
+    m = rtt.stream_model(_tiny_qwen(tmp_path / "t", 0, tied=False), budget="24MiB", device="cpu")
+    w = m.memopro_weights
+    w.copy, w.gpu_budget = True, 0
+    name_of = {id(p): n for n, p in m.named_parameters()}
+    copied = []
+    copy_now = w._copy_now
+    monkeypatch.setattr(
+        w, "_copy_now", lambda pid, *a, **k: copied.append(name_of[pid]) or copy_now(pid, *a, **k)
+    )
+    monkeypatch.setattr(rtt, "LOSS_CHUNK_BYTES", 8 * 8000 * 4)  # 8 positions: 8 chunks of 64
+    texts = [" ".join(f"w{(i * 7 + j) % 50 + 2}" for j in range(60)) for i in range(3)]
+    r = memopro.finetune(
+        m, texts, tokenizer=_word_tokenizer(), seq_len=64, checkpointing=checkpointing
+    )
+    steps = len(r.losses)
+    assert steps > 1
+    assert copied.count("lm_head.weight") == steps
+    for layer in (1, 3):  # layer 0's input needs no gradient without checkpointing
+        assert copied.count(f"model.layers.{layer}.self_attn.q_proj.weight") == 2 * steps
+        assert copied.count(f"model.layers.{layer}.mlp.down_proj.weight") == 2 * steps
+    assert w._holding == {} and w.pinned == {}
+
+
+def test_each_loss_chunk_runs_the_head_once(tmp_path):
+    """0398: a chunk's gradient is taken right after its forward, so nothing is recomputed (3B's
+    head and loss on an M1, 512 tokens: 5.2 -> 3.2 s)."""
+    m = rtt.stream_model(_tiny_qwen(tmp_path / "t", 0), budget="24MiB", device="cpu")
+    add_lora(m)
+    rtt.enable_checkpointing(m)
+    m.train()
+    calls = []
+    m.get_output_embeddings().register_forward_hook(lambda *a: calls.append(1))
+    ids = torch.randint(0, 8000, (1, 33), generator=torch.Generator().manual_seed(4))
+    with rtt.saved_weights(m):
+        rtt.causal_lm_loss(m, ids, chunk=8).backward()
+    assert len(calls) == 4
+
+
+def _checkpointed_loss(model, ids, chunk):
+    """The chunked loss with every chunk checkpointed, as memopro computed it before 0398."""
+    from torch.utils.checkpoint import checkpoint
+
+    hidden = getattr(model, model.base_model_prefix)(input_ids=ids).last_hidden_state[:, :-1]
+    head = model.get_output_embeddings()
+
+    def part(h, t):
+        logits = head(h).float()
+        return torch.nn.functional.cross_entropy(
+            logits.reshape(-1, logits.shape[-1]), t.reshape(-1), reduction="sum"
+        )
+
+    total = torch.zeros((), device=hidden.device)
+    for i in range(0, hidden.shape[1], chunk):
+        total = total + checkpoint(
+            part, hidden[:, i : i + chunk], ids[:, 1:][:, i : i + chunk], use_reentrant=True
+        )
+    return total / ids[:, 1:].numel()
+
+
+@pytest.mark.parametrize("scale", [1.0, 0.3])
+@pytest.mark.parametrize("head_trains", [False, True])
+@pytest.mark.parametrize("device", ["cpu", "mps"])
+def test_the_chunked_loss_keeps_the_bits_of_checkpointed_chunks(
+    tmp_path, device, head_trains, scale
+):
+    """0398: the loss and every trained gradient equal, bit for bit, those of checkpointed
+    chunks: also when the caller scales the loss (gradient accumulation, loss scaling) and when
+    the output head itself is trained."""
+    from memopro.env._torch import mps_usable
+
+    peft = pytest.importorskip("peft")
+    if device == "mps" and not mps_usable():
+        pytest.skip("needs a usable Apple GPU")
+    path = _tiny_qwen(tmp_path / "t", 0, tied=False)
+    ids = torch.randint(0, 8000, (2, 30), generator=torch.Generator().manual_seed(4)).to(device)
+    results = []
+    for loss_of in (_checkpointed_loss, rtt.causal_lm_loss):
+        torch.manual_seed(0)
+        m = rtt.stream_model(path, budget="32MiB", device=device)
+        targets = ["q_proj", "v_proj", *(["lm_head"] if head_trains else [])]
+        peft.get_peft_model(m, peft.LoraConfig(r=4, target_modules=targets))
+        g = torch.Generator().manual_seed(1)
+        for name, p in m.named_parameters():
+            if p.requires_grad:  # on the meta device, as the streamed weights are
+                owner, _, leaf = name.rpartition(".")
+                value = torch.randn(p.shape, generator=g).mul_(0.01).to(device)
+                setattr(m.get_submodule(owner), leaf, torch.nn.Parameter(value))
+        rtt.enable_checkpointing(m)
+        m.train()
+        with rtt.saved_weights(m):
+            loss = loss_of(m, ids, chunk=8)
+            (loss * scale).backward()
+        grads = {n: p.grad.cpu() for n, p in m.named_parameters() if p.requires_grad}
+        results.append((loss.detach().cpu(), grads))
+        m.memopro_weights.finish()
+        assert m.memopro_runtime.stats()["pinned_bytes"] == 0
+    (want, want_grads), (got, got_grads) = results
+    assert torch.equal(got, want)
+    assert any("lm_head" in n for n in got_grads) == head_trains
+    assert all(g.abs().sum() > 0 for g in want_grads.values())
+    assert all(torch.equal(got_grads[n], want_grads[n]) for n in want_grads)
 
 
 def test_loss_never_multiplies_over_more_than_2_17_vocabulary_rows_on_mps(tmp_path, monkeypatch):
@@ -1425,10 +1549,11 @@ def test_a_small_weight_stored_in_another_dtype_is_cast_as_from_pretrained_does(
         assert torch.equal(m(input_ids=ids).logits, plain(input_ids=ids).logits)
 
 
-def _cuda_model(whole, cached=0, auto=1 << 30):
+def _cuda_model(whole, cached=0, auto=1 << 30, layers=32):
     buffers = {0: (types.SimpleNamespace(nbytes=whole), None, None)}
     dropped = []
     weights = types.SimpleNamespace(
+        model=types.SimpleNamespace(config=types.SimpleNamespace(num_hidden_layers=layers)),
         buffers=buffers,
         gpu_budget=auto,
         auto_gpu_budget=auto,
@@ -1483,6 +1608,20 @@ def test_training_leaves_the_largest_weight_out_of_the_gpu_cache():
     w.gpu_budget, w.auto_gpu_budget = 8192 * mb, None  # the user's gpu_budget stands
     llm._leave_gpu_room(w)
     assert w.gpu_budget == 8192 * mb
+
+
+def test_training_leaves_a_layer_out_of_the_gpu_cache_when_it_is_larger_than_any_weight():
+    """0398: a recomputed layer's copies stay on the GPU until its backward has used them. In
+    Mistral-7B a layer (0.44 GB) is larger than the largest weight (0.27 GB, a small head)."""
+    from memopro import llm
+
+    mb = 1 << 20
+    m, dropped = _cuda_model(100 * mb, auto=4096 * mb, layers=4)
+    w = m.memopro_weights
+    for i in range(1, 16):  # 1,600 MB in 4 layers
+        w.buffers[i] = (types.SimpleNamespace(nbytes=100 * mb), None, None)
+    llm._leave_gpu_room(w)
+    assert w.gpu_budget == (4096 - 400) * mb and dropped
 
 
 def test_an_out_of_memory_with_the_whole_model_kept_retries_with_the_automatic_cache(
