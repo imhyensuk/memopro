@@ -1,0 +1,10 @@
+evict_sim.py    copies in 3 steps: model 2578 / T4 recorded 2578; 719.6 GB / 719.6 GB; per step 236.0 GB today, 34.3 GB fixed
+evict_run.py    GB re-read per steady step, real Runtime at 1/256 size (today's policy, no prefetch, LRU, optimal)
+  limit 4.24GB  today's trace 42.3 37.7 28.0 27.6 | fixed trace 33.6 27.8 28.4 27.6
+  limit 7.45GB  today's trace 33.8 29.2 21.8 21.4 | fixed trace 26.5 21.5 21.9 21.4
+evict_check.py  re-read GB in 3 steps, sim (no delay / 1 ms per pin) vs T4: 6GiB 118.5 / 129.4 vs 107.6; 9GiB 97.6 / 103.6 vs 83.8
+policy.py       7B M1 generate EMA = optimal except at 2.90GB (12.8 vs 12.4)
+cursor.py       14B train today 37.7 / 29.1, cursor 27.6 / 21.1, optimal 27.6 / 21.1
+mps.py mat      transposed product 901 vs 534 GFLOPS once; NOT reproduced by bwd.py (0.94-1.08x)
+mps.py head     3B head and loss, 512 tokens: today 5.22 s, one forward 3.18 s, same bits
+head.py         chunk 13: head only 1.81 s, head + loss 2.80 s; one forward 3.31 s; chunk 52: 5.96 s (other bits)
