@@ -4,6 +4,21 @@ All notable changes are recorded here. The research log (`docs/research/`) holds
 
 ## Unreleased
 
+### Faster: training steps (0397, 0398)
+- The output head runs once per piece of the loss instead of twice, and on CUDA it is copied to
+  the GPU once per step. Before, every piece copied it again in its forward, recomputation and
+  backward: 120 times per step at 512 tokens, 98% of what Qwen2.5-7B copied on a T4. A
+  recomputed layer's copies also serve the backward right after it. Losses and adapters are the
+  same bit for bit. Steps on an 8 GB M1 took about 15% less time on a small model with a
+  151,936-word vocabulary; CUDA times are not measured yet.
+- On CUDA the automatic GPU cache leaves room for a whole layer when that is larger than the
+  largest weight.
+
+## 0.2.1
+
+Two fixes. Upgrade if you use transformers 5.24 or later: with it, 0.2.0 can give wrong text or NaN
+without an error. If you stay on 0.2.0, keep `transformers<5.24`, and pass `draft=None` for Gemma 4.
+
 ### Fixed: wrong results with new transformers versions (0399)
 - `generate` with a draft (also one memopro picks itself) gives the text of plain greedy
   generation again with transformers 5.24 and later. These call a layer's cache `cache` instead
@@ -23,16 +38,6 @@ All notable changes are recorded here. The research log (`docs/research/`) holds
 - `memopro.load` of a model that fits an Apple GPU could hang without an error: safetensors 0.8.0
   deadlocks when two of transformers' loader threads make the process's first read on MPS at the
   same moment. memopro now makes that first read itself, from one thread, before loading.
-
-### Faster: training steps (0397, 0398)
-- The output head runs once per piece of the loss instead of twice, and on CUDA it is copied to
-  the GPU once per step. Before, every piece copied it again in its forward, recomputation and
-  backward: 120 times per step at 512 tokens, 98% of what Qwen2.5-7B copied on a T4. A
-  recomputed layer's copies also serve the backward right after it. Losses and adapters are the
-  same bit for bit. Steps on an 8 GB M1 took about 15% less time on a small model with a
-  151,936-word vocabulary; CUDA times are not measured yet.
-- On CUDA the automatic GPU cache leaves room for a whole layer when that is larger than the
-  largest weight.
 
 ## 0.2.0
 

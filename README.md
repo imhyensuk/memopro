@@ -854,7 +854,7 @@ PyTorch의 MPS 할당기는 압박이 없으면 약 1GiB 힙을 따로 잡습니
 <details>
 <summary><b>MoE 모델이 거부됩니다.</b></summary>
 
-0.2.0은 전문가 가중치를 합쳐 쓰는 MoE 모델의 흘려 쓰기를 지원하지 않습니다. 일반(dense) 모델을 쓰십시오.
+0.2.1은 전문가 가중치를 합쳐 쓰는 MoE 모델의 흘려 쓰기를 지원하지 않습니다. 일반(dense) 모델을 쓰십시오.
 </details>
 
 <details>
@@ -913,7 +913,7 @@ cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings
   author  = {Im, Hyeonseok},
   title   = {memopro},
   year    = {2026},
-  version = {0.2.0},
+  version = {0.2.1},
   url     = {https://github.com/imhyensuk/memopro}
 }
 ```
@@ -930,7 +930,8 @@ cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings
 
 | 버전 | 주요 내용 |
 |---|---|
-| **0.2.0** | 첫 0.2 정식판. 무손실만, 실행 중 디스크 쓰기 없음, 프로세스 전체 상한. 14B를 T4에서 생성·학습, 모델 계열 확대(Qwen3·Qwen3.5·Llama·Gemma·Phi·Granite·SmolLM·Mistral), CUDA 학습의 GPU 캐시 수정, 스왑 위험 경고 |
+| **0.2.1** | 새 transformers(5.24 이상)에서 초안을 쓴 생성과 Qwen3.5가 틀린 결과를 내던 문제 수정, Apple GPU에서 `load`가 멈출 수 있던 문제 수정. **0.2.0 사용자는 올리기를 권합니다** |
+| 0.2.0 | 첫 0.2 정식판. 무손실만, 실행 중 디스크 쓰기 없음, 프로세스 전체 상한. 14B를 T4에서 생성·학습, 모델 계열 확대(Qwen3·Qwen3.5·Llama·Gemma·Phi·Granite·SmolLM·Mistral), CUDA 학습의 GPU 캐시 수정, 스왑 위험 경고 |
 | 0.2.0b1~b4 | 베타: `finetune`/`generate`, mlx-lm 모델, `enable`, `sort`/`join`, `locked=True`, 직접 불러온 모델(Unsloth), Windows wheel |
 | 0.1.x | 첫 공개판: 진단(`doctor`, census), hibernate, 접근 계층(`load`, `check`, `optimize`, `train_session`), `memopro run` |
 
