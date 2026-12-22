@@ -1466,9 +1466,17 @@ def test_a_model_you_loaded_trains_and_generates_as_it_is(tmp_path):
         memopro.generate(model, "w2", max_new_tokens=2)
 
 
-def test_an_out_of_memory_with_an_automatic_draft_retries_without_it(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "error",
+    [
+        torch.OutOfMemoryError("CUDA out of memory (simulated)"),
+        memopro.ModeUnavailable("generate", "rows"),
+    ],
+)
+def test_a_failure_with_an_automatic_draft_retries_without_it(tmp_path, monkeypatch, error):
     """0366: a draft memopro chose must never cost the generation: a CUDA out-of-memory while
-    drafting (E068 0.2.0b4, 7B on a T4) is answered with the same text without the draft."""
+    drafting (E068 0.2.0b4, 7B on a T4) is answered with the same text without the draft; so is a
+    model whose rows cannot be verified one at a time (0399)."""
     from memopro import llm
 
     tokenizers = pytest.importorskip("tokenizers")
@@ -1491,7 +1499,7 @@ def test_an_out_of_memory_with_an_automatic_draft_retries_without_it(tmp_path, m
     def generate(model, ids, draft=None, **kw):
         calls.append(draft)
         if draft is not None:
-            raise torch.OutOfMemoryError("CUDA out of memory (simulated)")
+            raise error
         return real(model, ids, **kw)
 
     monkeypatch.setattr(llm, "_auto_draft", lambda *a, **k: Draft())
@@ -1529,6 +1537,56 @@ def test_a_module_reading_a_childs_weight_gets_it_pinned(tmp_path):
     with torch.no_grad():
         want = plain.generate(input_ids=ids, **kw)
     assert torch.equal(rtt.generate(m, ids, **kw), want)
+    with pytest.raises(memopro.ModeUnavailable, match="self_attn"):  # its rows cannot be split
+        rtt.generate(m, ids, draft=plain, **kw)
+
+
+def test_rows_that_cannot_be_split_are_refused_not_computed_together(tmp_path):
+    """0399: transformers 5.24 renamed the layers' cache argument; `_row_invariant` did not find
+    it and silently computed all rows together. Without a cache it now refuses."""
+    m = rtt.stream_model(_tiny_qwen(tmp_path / "t", 0), budget="64MiB", device="cpu")
+    ids = torch.tensor([[5, 9, 16, 23]])
+    refused = pytest.raises(memopro.ModeUnavailable, match="cache")
+    with torch.no_grad(), rtt._row_invariant(m, 2), refused:
+        m(input_ids=ids, use_cache=False)
+
+
+def test_a_weight_read_outside_its_modules_forward_is_the_streamed_one(tmp_path, monkeypatch):
+    """0399: however a module reaches the weight of a child it does not call (here a function
+    outside the class, a loop, ``.data``), an operation on it computes with the real weight, in
+    training too; describing or listing the weights reads none."""
+    path = _tiny_qwen(tmp_path / "t", 0)
+    plain = transformers.AutoModelForCausalLM.from_pretrained(path, dtype="auto").eval()
+    m = rtt.stream_model(path, budget="64MiB", device="cpu")
+    ids = torch.tensor([[5, 9, 16, 23]])
+
+    reads = m.memopro_runtime.stats()["used"]
+    assert m.dtype == torch.bfloat16 and m.num_parameters() == plain.num_parameters()
+    assert all(t.is_meta for t in m.state_dict().values())
+    assert "meta" in repr(m.lm_head.weight)
+    assert m.memopro_runtime.stats()["used"] == reads
+
+    def product(x, child):
+        return torch.nn.functional.linear(x, child.weight.detach())
+
+    def forward(self, x):
+        a, b = (product(x, child) for child in (self.gate_proj, self.up_proj))
+        return (self.act_fn(a) * b) @ self.down_proj.weight.data.T
+
+    monkeypatch.setattr(type(plain.model.layers[0].mlp), "forward", forward)
+    with torch.no_grad():
+        assert torch.equal(m(input_ids=ids).logits, plain(input_ids=ids).logits)
+    grads = []
+    for model in (plain, m):
+        model.requires_grad_(False)
+        x = plain.model.embed_tokens.weight[ids].detach().requires_grad_()
+        with rtt.saved_weights(m):
+            model(inputs_embeds=x).logits.float().logsumexp(-1).sum().backward()
+        grads.append(x.grad)
+    assert torch.equal(*grads)
+    assert m.memopro_weights.pinned == {}
+    m.memopro_weights.finish()
+    assert m.memopro_runtime.stats()["pinned_bytes"] == 0
 
 
 def test_a_small_weight_stored_in_another_dtype_is_cast_as_from_pretrained_does(tmp_path):

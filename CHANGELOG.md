@@ -4,6 +4,21 @@ All notable changes are recorded here. The research log (`docs/research/`) holds
 
 ## Unreleased
 
+### Fixed: wrong results with new transformers versions (0399)
+- `generate` with a draft (also one memopro picks itself) gives the text of plain greedy
+  generation again with transformers 5.24 and later. These call a layer's cache `cache` instead
+  of `past_key_values`; memopro did not find it and checked the proposed tokens together, which
+  can turn a near-tie (3 of 120 generations of a tiny random model). The cache is now found by
+  what it is.
+- A model whose rows cannot be computed one at a time is refused with a draft instead of computed
+  differently without a word; with an automatic draft it generates without one. This concerns
+  Gemma 4, whose drafts could change the text with every transformers version (1 of 60
+  generations of a tiny random model), and Qwen3.5.
+- Streamed Qwen3.5 no longer gives NaN and wrong text with transformers 5.25 and later, which read
+  `conv1d.weight` in a function outside the module. Any operation on a streamed weight outside
+  its own module's forward now gets the real weight, however the code reaches it, instead of
+  computing with an empty one without an error.
+
 ### Faster: training steps (0397, 0398)
 - The output head runs once per piece of the loss instead of twice, and on CUDA it is copied to
   the GPU once per step. Before, every piece copied it again in its forward, recomputation and

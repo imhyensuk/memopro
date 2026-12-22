@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from memopro._errors import BudgetExceeded, InvalidArgument, MemoproError
+from memopro._errors import BudgetExceeded, InvalidArgument, MemoproError, ModeUnavailable
 
 __all__ = ["FinetuneResult", "finetune", "generate"]
 
@@ -531,7 +531,7 @@ def generate(
         if not (auto and draft is not None):
             raise
         out = None  # retried below, once the exception (and the draft it holds) is gone
-    except (RuntimeError, TypeError, ValueError) as e:
+    except (RuntimeError, TypeError, ValueError, ModeUnavailable) as e:
         # a draft memopro chose must not cost the generation, whatever stopped it: out of memory
         # (0366), a stateful model (Qwen3.5) or one that needs a mask (DeepSeek V3.2, 0374);
         # nor must the room it chose for the whole model (0370)
