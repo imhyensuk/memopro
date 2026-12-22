@@ -2,7 +2,10 @@
 
 All notable changes are recorded here. The research log (`docs/research/`) holds the reasons.
 
-## Unreleased
+## 0.2.1
+
+Two fixes. Upgrade if you use transformers 5.24 or later: with it, 0.2.0 can give wrong text or NaN
+without an error. If you stay on 0.2.0, keep `transformers<5.24`, and pass `draft=None` for Gemma 4.
 
 ### Fixed: wrong results with new transformers versions (0399)
 - `generate` with a draft (also one memopro picks itself) gives the text of plain greedy
