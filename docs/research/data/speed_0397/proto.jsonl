@@ -1,0 +1,8 @@
+{"mode": "A", "batch": 1, "copies": 85.0, "MB": 20.9, "losses": ["0x1.7e2a0e0000000p+3", "0x1.7fb3200000000p+3", "0x1.7e609e0000000p+3"], "adapter": "d9a2ab8ac04e467c", "s": 6.9}
+{"mode": "today", "batch": 1, "copies": 93.0, "MB": 176.7, "losses": ["0x1.7e2a0e0000000p+3", "0x1.7fb3200000000p+3", "0x1.7e609e0000000p+3"], "adapter": "d9a2ab8ac04e467c", "s": 7.1}
+{"mode": "AB", "batch": 1, "copies": 57.0, "MB": 20.4, "losses": ["0x1.7e2a0e0000000p+3", "0x1.7fb3200000000p+3", "0x1.7e609e0000000p+3"], "adapter": "d9a2ab8ac04e467c", "s": 6.6}
+{"mode": "B", "batch": 1, "copies": 62.0, "MB": 117.8, "losses": ["0x1.7e2a0e0000000p+3", "0x1.7fb3200000000p+3", "0x1.7e609e0000000p+3"], "adapter": "d9a2ab8ac04e467c", "s": 6.8}
+{"mode": "A", "batch": 4, "copies": 85.0, "MB": 20.9, "losses": ["0x1.7ec9d60000000p+3", "0x1.7e745e0000000p+3", "0x1.7e8c480000000p+3"], "adapter": "a53632b0de33a5a8", "s": 28.3}
+{"mode": "today", "batch": 4, "copies": 123.0, "MB": 760.6, "losses": ["0x1.7ec9d60000000p+3", "0x1.7e745e0000000p+3", "0x1.7e8c480000000p+3"], "adapter": "a53632b0de33a5a8", "s": 29.2}
+{"mode": "AB", "batch": 4, "copies": 57.0, "MB": 20.4, "losses": ["0x1.7ec9d60000000p+3", "0x1.7e745e0000000p+3", "0x1.7e8c480000000p+3"], "adapter": "a53632b0de33a5a8", "s": 26.4}
+{"mode": "B", "batch": 4, "copies": 82.0, "MB": 507.1, "losses": ["0x1.7ec9d60000000p+3", "0x1.7e745e0000000p+3", "0x1.7e8c480000000p+3"], "adapter": "a53632b0de33a5a8", "s": 27.1}

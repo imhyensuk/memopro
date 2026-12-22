@@ -594,13 +594,16 @@ def _keep_whole_on_gpu(m: Any, estimate: int) -> bool:
 
 
 def _leave_gpu_room(weights: Any) -> None:
-    """Back to the automatic CUDA cache, less the largest weight: training's activations need the
-    room generation gave up, and the backward pass copies an uncached weight in beside them
-    (14B's 1.45 GiB head filled a T4 and cuBLAS could not start, 0380)."""
+    """Back to the automatic CUDA cache, less the largest weight or an average layer, the larger:
+    training's activations need the room generation gave up, and beside them the loss copies an
+    uncached output head in (14B's 1.45 GiB head filled a T4 and cuBLAS could not start, 0380) and
+    a recomputed layer's copies stay until its backward has used them (0398)."""
     auto = weights.auto_gpu_budget
     if auto is None:
         return
-    want = max(0, auto - max(b[0].nbytes for b in weights.buffers.values()))
+    sizes = [b[0].nbytes for b in weights.buffers.values()]
+    layers = getattr(weights.model.config, "num_hidden_layers", None) or len(sizes)
+    want = max(0, auto - max(*sizes, sum(sizes) // layers))
     if weights.gpu_budget > want:
         weights.gpu_budget = want
         weights.drop_gpu_cache()

@@ -39,6 +39,7 @@ each layer's weights pinned once for all of them (0142).
 from __future__ import annotations
 
 import contextlib
+import functools
 import warnings
 import weakref
 from collections.abc import Iterator
@@ -324,8 +325,8 @@ class StreamedWeights:
         self._order: list[Any] = []
         self._seen: set[Any] = set()
         self._stream: Any = None
-        # device copies held for a whole layer while a verification runs its rows one at a time
-        # (`_row_invariant`): each row's leaves reuse them instead of copying again (0276)
+        # device copies held while a module runs several times (`holding`): a layer verifying its
+        # rows one at a time (0276), the output head over the loss's chunks (0398)
         self._holding: dict[int, Any] = {}
         self.copy_stats = {
             "copies": 0,
@@ -604,6 +605,26 @@ class StreamedWeights:
             for pid in want:
                 self._prefetched[pid] = self._copy_now(pid)
 
+    @contextlib.contextmanager
+    def holding(self, module: Any) -> Iterator[None]:
+        """Pin the weights under ``module`` once while the block runs it several times (the
+        tensors keep them pinned; each leaf's own hooks then reuse the pinned memory, or on CUDA
+        the device copies)."""
+        held = {
+            id(p): self._tensor(id(p))
+            for m in module.modules()
+            if m in self._own
+            for _, _, p in self._own[m]
+        }
+        if self.copy:
+            self._holding.update(held)
+        try:
+            yield
+        finally:
+            for pid in held:
+                self._holding.pop(pid, None)
+            held.clear()
+
     def drop_gpu_cache(self) -> None:
         """Give back the device copies kept by the cache and the prefetch."""
         self.gpu_cache.clear()
@@ -644,10 +665,16 @@ class StreamedWeights:
     # ---------------------------------------------------------------- backward
 
     def pack(self, t: Any) -> Any:
+        import torch
+
         if t.requires_grad or t.device.type != self.device.type:
             return t
         info = self.pinned.get(t.untyped_storage().data_ptr())
         if info is None:
+            return t
+        if self.copy and torch._C._current_graph_task_id() != -1:
+            # saved during a backward pass: a checkpointed layer recomputed, whose own backward
+            # comes next; keeping the device copy until then saves copying it again (0398)
             return t
         buf, dtype, numel = info
         return (
@@ -1154,24 +1181,6 @@ def _row_invariant(model: Any, prompt: int) -> Iterator[None]:
     weights = model.memopro_weights
     state = {"before": 0, "rows": 0}  # the cache length before this pass, its rows
 
-    def hold(module: Any) -> dict[int, Any]:
-        """Pin the weights under ``module`` once for all rows (the tensors keep them pinned;
-        each leaf's own hooks then reuse the pinned memory, or on CUDA the device copies)."""
-        held = {
-            id(p): weights._tensor(id(p))
-            for m in module.modules()
-            if m in weights._own
-            for _, _, p in weights._own[m]
-        }
-        if weights.copy:
-            weights._holding.update(held)
-        return held
-
-    def release(held: dict[int, Any]) -> None:
-        for pid in held:
-            weights._holding.pop(pid, None)
-        held.clear()
-
     def layer_forward(layer: Any, original: Any) -> Any:
         def forward(hidden: Any, *args: Any, **kw: Any) -> Any:
             # by what it is: transformers 5.24 renamed `past_key_values` to `cache` (0399)
@@ -1202,8 +1211,7 @@ def _row_invariant(model: Any, prompt: int) -> Iterator[None]:
                 kw.get("position_ids"),
                 kw.get("position_embeddings"),
             )
-            held = hold(layer)
-            try:
+            with weights.holding(layer):
                 outs = []
                 if block:
                     part = dict(kw)
@@ -1220,8 +1228,6 @@ def _row_invariant(model: Any, prompt: int) -> Iterator[None]:
                     if emb is not None:
                         one["position_embeddings"] = tuple(_rows(e, i, i + 1) for e in emb)
                     outs.append(original(_rows(hidden, i, i + 1), **one))
-            finally:
-                release(held)
             return torch.cat(outs, dim=1)
 
         return forward
@@ -1246,8 +1252,7 @@ def _row_invariant(model: Any, prompt: int) -> Iterator[None]:
             # the prompt's last row (if this pass has it) as plain generation's prompt pass gives
             # it to the head: the last row of the prompt's block, a view with the block's strides
             last = prompt - 1 - state["before"] - (state["rows"] - q)
-            held = hold(head)
-            try:
+            with weights.holding(head):
                 return torch.cat(
                     [
                         original(
@@ -1259,8 +1264,6 @@ def _row_invariant(model: Any, prompt: int) -> Iterator[None]:
                     ],
                     dim=1,
                 )
-            finally:
-                release(held)
 
         return forward
 
@@ -1338,12 +1341,38 @@ LOSS_CHUNK_BYTES = 8 << 20
 VOCAB_SLICE = 1 << 16
 
 
+@functools.cache
+def _loss_with_gradient() -> Any:
+    """The autograd function of a loss whose gradient is taken along with it by
+    ``run(hidden, scale) -> (summed loss, scale x gradient)``. Made on first use, once: this
+    module does not import torch, and a class per step would keep the model in a cycle."""
+    import torch
+
+    class LossWithGradient(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx: Any, hidden: Any, count: Any, run: Any) -> Any:
+            ctx.save_for_backward(hidden)
+            ctx.count, ctx.run = count, run
+            total, ctx.grad = run(hidden, torch.ones((), device=hidden.device) / count)
+            return total / count
+
+        @staticmethod
+        def backward(ctx: Any, g: Any) -> Any:
+            # a scaled loss (gradient accumulation, loss scaling) is taken again with its scale:
+            # scaling the 16-bit gradient afterwards would round it twice or lose small values
+            grad = ctx.grad if g == 1 else ctx.run(ctx.saved_tensors[0], g / ctx.count)[1]
+            return grad, None, None
+
+    return LossWithGradient
+
+
 def causal_lm_loss(model: Any, input_ids: Any, labels: Any = None, chunk: int | None = None) -> Any:
     """Next-token cross-entropy (mean over labels other than -100) computed ``chunk`` positions
-    at a time, each chunk recomputed in the backward pass: the full float32 logits
-    (positions x vocabulary) never exist at once (E3, 0133). By default a chunk's float32 logits
-    stay under ``LOSS_CHUNK_BYTES`` (0136). Same mathematics as the model's own loss; the
-    summation order differs, so the last bits can differ from it."""
+    at a time, each chunk's gradient taken right after its forward: the full float32 logits
+    (positions x vocabulary) never exist at once (E3, 0133), and the output head runs once per
+    chunk and reaches the GPU once per step (0398). By default a chunk's float32 logits stay
+    under ``LOSS_CHUNK_BYTES`` (0136). Same mathematics as the model's own loss; the summation
+    order differs, so the last bits can differ from it."""
     import torch
     import torch.nn.functional as F
     from torch.utils.checkpoint import checkpoint
@@ -1382,8 +1411,34 @@ def causal_lm_loss(model: Any, input_ids: Any, labels: Any = None, chunk: int | 
             dim=-1,
         )
 
-    total = torch.zeros((), device=hidden.device)
-    for start in range(0, hidden.shape[1], chunk):
-        h, t = hidden[:, start : start + chunk], targets[:, start : start + chunk]
-        total = total + checkpoint(part, h, t, use_reentrant=True)
-    return total / count.clamp_min(1)
+    count = count.clamp_min(1)
+    weights = getattr(model, "memopro_weights", None)
+
+    def pieces(hidden: Any) -> Iterator[tuple[Any, Any]]:
+        for start in range(0, hidden.shape[1], chunk):
+            yield hidden[:, start : start + chunk], targets[:, start : start + chunk]
+
+    if (
+        not hidden.requires_grad
+        or hidden.shape[1] == 0
+        or any(p.requires_grad for p in head.parameters())
+    ):
+        # no gradient to take now, or the head's own weights need theirs from the backward pass
+        total = torch.zeros((), device=hidden.device)
+        for h, t in pieces(hidden):
+            total = total + checkpoint(part, h, t, use_reentrant=True)
+        return total / count
+
+    def run(hidden: Any, scale: Any) -> tuple[Any, Any]:
+        """The summed loss, and ``scale`` times its gradient for ``hidden``."""
+        total, grads = torch.zeros((), device=hidden.device), []
+        held = contextlib.nullcontext() if weights is None else weights.holding(head)
+        with held, torch.enable_grad():
+            for h, t in pieces(hidden):
+                h = h.detach().requires_grad_()
+                loss = part(h, t)
+                grads.append(torch.autograd.grad(loss, h, scale)[0])
+                total = total + loss.detach()
+        return total, torch.cat(grads, dim=1)
+
+    return _loss_with_gradient().apply(hidden, count, run)

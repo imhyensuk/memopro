@@ -2,6 +2,18 @@
 
 All notable changes are recorded here. The research log (`docs/research/`) holds the reasons.
 
+## Unreleased
+
+### Faster: training steps (0397, 0398)
+- The output head runs once per piece of the loss instead of twice, and on CUDA it is copied to
+  the GPU once per step. Before, every piece copied it again in its forward, recomputation and
+  backward: 120 times per step at 512 tokens, 98% of what Qwen2.5-7B copied on a T4. A
+  recomputed layer's copies also serve the backward right after it. Losses and adapters are the
+  same bit for bit. Steps on an 8 GB M1 took about 15% less time on a small model with a
+  151,936-word vocabulary; CUDA times are not measured yet.
+- On CUDA the automatic GPU cache leaves room for a whole layer when that is larger than the
+  largest weight.
+
 ## 0.2.1
 
 Two fixes. Upgrade if you use transformers 5.24 or later: with it, 0.2.0 can give wrong text or NaN
