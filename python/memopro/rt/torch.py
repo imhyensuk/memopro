@@ -39,8 +39,6 @@ each layer's weights pinned once for all of them (0142).
 from __future__ import annotations
 
 import contextlib
-import inspect
-import re
 import warnings
 import weakref
 from collections.abc import Iterator
@@ -343,6 +341,12 @@ class StreamedWeights:
         self.edr = False
         self.gpu_edr: dict[int, Any] = {}
         prefix = getattr(model, "base_model_prefix", "") or ""
+        placeholder, made = _placeholders(self), {}  # tied weights share one
+        for module in model.modules():
+            for slots in (module._parameters, module._buffers):
+                for name, t in slots.items():
+                    if t is not None and t.is_meta:
+                        slots[name] = made.setdefault(t, placeholder(t, t.requires_grad))
         # one runtime buffer per distinct parameter object (tied weights share one)
         self.buffers: dict[int, tuple[Any, torch.dtype, tuple[int, ...]]] = {}
         self.cast: set[int] = set()  # small weights cast once to the model's dtype, not streamed
@@ -393,7 +397,10 @@ class StreamedWeights:
         self._held: dict[Any, list[list[Any]]] = {}
         self._handles = []
         for module in model.modules():
-            owners = _weight_readers(module)
+            # nn.MultiheadAttention computes in one fast kernel, as in a plain run, only if it finds
+            # out_proj's weight there (SigLIP, 0270); any other read of a child is `_read`'s
+            mha = isinstance(module, torch.nn.MultiheadAttention)
+            owners = module.modules() if mha else (module,)
             own = [
                 (owner, n, p)
                 for owner in owners
@@ -457,6 +464,12 @@ class StreamedWeights:
             # the tensor keeps `pin` alive, and the pin keeps the memory put (0115)
             t = torch.frombuffer(pin, dtype=dtype, count=numel).view(shape)
         self.pinned[t.untyped_storage().data_ptr()] = (buf, dtype, numel)
+        return t
+
+    def _read(self, pid: int) -> Any:
+        """A weight for an operation outside its module's forward: pinned while the tensor lives."""
+        t = self._tensor(pid)
+        weakref.finalize(t, self.pinned.pop, t.untyped_storage().data_ptr(), None)
         return t
 
     def _copy_now(self, pid: int, non_blocking: bool = False) -> Any:
@@ -608,7 +621,7 @@ class StreamedWeights:
         for owner, name, param in self._own[module]:
             t = self._tensor(id(param))
             slots = owner._parameters if name in owner._parameters else owner._buffers
-            # not `param`: a parent reading this weight (_weight_readers) may hold it already
+            # not `param`: nn.MultiheadAttention may hold this weight of its child already
             before = slots[name]
             slots[name] = (
                 torch.nn.Parameter(t, requires_grad=False) if slots is owner._parameters else t
@@ -674,23 +687,43 @@ class StreamedWeights:
                 torch.mps.empty_cache()
 
 
-def _weight_readers(module: Any) -> tuple[Any, ...]:
-    """``module`` and the children whose weights it reads without calling them: nothing pins
-    those, and a meta weight in an operation gives garbage, not an error (Qwen3.5's
-    ``self.conv1d.weight``, 0374; nn.MultiheadAttention's out_proj, SigLIP, 0270). ponytail: reads
-    in ``forward`` itself; one in a helper method is missed, which the E073 preflight would show."""
-    import torch
+# what a tensor tells about itself without its values
+_DESCRIBES = {
+    *("size", "dim", "ndimension", "numel", "nelement", "element_size", "stride"),
+    *("storage_offset", "untyped_storage", "is_floating_point", "is_complex", "is_contiguous"),
+    *("__len__", "__repr__", "__format__", "__set__"),
+}
 
-    if isinstance(module, torch.nn.MultiheadAttention):
-        return tuple(module.modules())
-    if not module._modules:
-        return (module,)
-    try:
-        source = inspect.getsource(inspect.unwrap(type(module).forward))
-    except (OSError, TypeError):
-        return (module,)
-    names = dict.fromkeys(re.findall(r"self\.(\w+)\.(?:weight|bias)\b", source))
-    return (module, *(module._modules[n] for n in names if module._modules.get(n) is not None))
+
+def _placeholders(weights: StreamedWeights) -> Any:
+    """The class of the tensors that stand for the streamed weights while these are not in
+    memory. An operation on a plain meta tensor can return noise instead of an error (linear and
+    conv do), and a module may read the weight of a child it never calls, by any path (Qwen3.5's
+    conv1d: 0374, 0399). An operation on one of these gets the streamed weight itself."""
+    import torch
+    from torch.utils._pytree import tree_map_only
+
+    class Streamed(torch.nn.Parameter):
+        @classmethod
+        def __torch_function__(
+            cls, func: Any, types: Any, args: Any = (), kwargs: Any = None
+        ) -> Any:
+            kwargs = kwargs or {}
+            name = func.__name__
+            if name == "detach":  # state_dict() lists every weight
+                return args[0]
+            in_place = name.endswith("_") and not name.endswith("__") and isinstance(args[0], cls)
+            with torch._C.DisableTorchFunctionSubclass():
+                if in_place or name in _DESCRIBES:
+                    return func(*args, **kwargs)
+                if name == "__get__":  # an attribute: .dtype is known here, .data is not
+                    value = func(*args, **kwargs)
+                    if not isinstance(value, torch.Tensor):
+                        return value
+            args, kwargs = tree_map_only(cls, lambda p: weights._read(id(p)), (args, kwargs))
+            return func(*args, **kwargs)
+
+    return Streamed
 
 
 def _tie(model: Any, config: Any) -> None:
@@ -1110,11 +1143,12 @@ def _row_invariant(model: Any, prompt: int) -> Iterator[None]:
     layers = getattr(base, "layers", None)
     norm = getattr(base, "norm", None) or getattr(base, "final_layernorm", None)  # Phi
     head = model.get_output_embeddings()
-    if layers is None or norm is None or head is None:
+    attention = layers is not None and all(hasattr(x, "self_attn") for x in layers)  # not Qwen3.5
+    if not attention or norm is None or head is None:
         raise ModeUnavailable(
             "memopro.rt.torch.generate",
-            f"{type(model).__name__}: no decoder layers/norm/output head where Llama-like "
-            "models keep them",
+            f"{type(model).__name__}: no decoder layers (each with self_attn)/norm/output head "
+            "where Llama-like models keep them",
             ("model.generate(..., assistant_model=draft) (outputs may differ at near-ties)",),
         )
     weights = model.memopro_weights
@@ -1140,15 +1174,25 @@ def _row_invariant(model: Any, prompt: int) -> Iterator[None]:
 
     def layer_forward(layer: Any, original: Any) -> Any:
         def forward(hidden: Any, *args: Any, **kw: Any) -> Any:
-            cache = kw.get("past_key_values")
+            # by what it is: transformers 5.24 renamed `past_key_values` to `cache` (0399)
+            cache = next((v for v in kw.values() if hasattr(v, "get_seq_length")), None)
             q = hidden.shape[1]
             if layer is layers[0]:
                 state["rows"] = q
                 state["before"] = (
                     0 if cache is None else cache.get_seq_length(layer.self_attn.layer_idx)
                 )
-            if args or cache is None or q == 1:
+            if q == 1:
                 return original(hidden, *args, **kw)
+            # computing the rows together could change the text. Positional arguments: Gemma 4's
+            # layers read each other's keys, so a row alone would see the rows after it
+            if args or cache is None:
+                raise ModeUnavailable(
+                    "memopro.rt.torch.generate(draft=...)",
+                    f"{type(layer).__name__} gets no cache or takes more than a cache, a mask and "
+                    "positions: its rows cannot be computed one at a time as in plain generation",
+                    ("draft=None",),
+                )
             before = cache.get_seq_length(layer.self_attn.layer_idx)
             block = max(0, min(q, prompt - before))
             if block == q:
