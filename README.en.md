@@ -854,7 +854,7 @@ Yes. A `quantization_config=` or `dtype=` passed to `memopro.load` is taken as t
 <details>
 <summary><b>An MoE model is refused.</b></summary>
 
-0.2.0 does not stream MoE models that fuse expert weights. Use a dense model.
+0.2.1 does not stream MoE models that fuse expert weights. Use a dense model.
 </details>
 
 <details>
@@ -913,7 +913,7 @@ If you use memopro in research, please cite it with the repository's **"Cite thi
   author  = {Im, Hyeonseok},
   title   = {memopro},
   year    = {2026},
-  version = {0.2.0},
+  version = {0.2.1},
   url     = {https://github.com/imhyensuk/memopro}
 }
 ```
@@ -930,7 +930,8 @@ The full history is in [CHANGELOG.md](https://github.com/imhyensuk/memopro/blob/
 
 | Version | Highlights |
 |---|---|
-| **0.2.0** | The first 0.2 release: lossless only, no disk writes during runs, a whole-process ceiling. 14B generation and training on a T4, more model families (Qwen3, Qwen3.5, Llama, Gemma, Phi, Granite, SmolLM, Mistral), a fix to the GPU cache in CUDA training, a swap-risk warning |
+| **0.2.1** | Fixes wrong results with new transformers versions (5.24 and later) in generation with a draft and with Qwen3.5, and a `load` that could hang on Apple GPUs. **Upgrading from 0.2.0 is recommended** |
+| 0.2.0 | The first 0.2 release: lossless only, no disk writes during runs, a whole-process ceiling. 14B generation and training on a T4, more model families (Qwen3, Qwen3.5, Llama, Gemma, Phi, Granite, SmolLM, Mistral), a fix to the GPU cache in CUDA training, a swap-risk warning |
 | 0.2.0b1-b4 | Betas: `finetune`/`generate`, mlx-lm models, `enable`, `sort`/`join`, `locked=True`, models loaded by the user (Unsloth), Windows wheels |
 | 0.1.x | First public releases: diagnosis (`doctor`, census), hibernate, the access layer (`load`, `check`, `optimize`, `train_session`), `memopro run` |
 
