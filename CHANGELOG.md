@@ -2,6 +2,13 @@
 
 All notable changes are recorded here. The research log (`docs/research/`) holds the reasons.
 
+## Unreleased
+
+### Fixed: `load` could stop for good on Apple GPUs (0400)
+- `memopro.load` of a model that fits an Apple GPU could hang without an error: safetensors 0.8.0
+  deadlocks when two of transformers' loader threads make the process's first read on MPS at the
+  same moment. memopro now makes that first read itself, from one thread, before loading.
+
 ## 0.2.0
 
 The first 0.2 release: everything in the 0.2.0 betas below, plus 14B on a T4, more model

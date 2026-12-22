@@ -41,6 +41,25 @@ def mps_usable() -> bool:
         return False
 
 
+@cache
+def first_mps_read() -> None:
+    """Read one number through safetensors on MPS, from this thread alone, once per process.
+
+    On its first MPS read safetensors (0.8.0 to 0.9.0-rc.1) asks whether torch takes MPS memory,
+    and a second thread arriving meanwhile waits for the answer while holding the GIL the first
+    one needs: both stop for good. transformers reads weights in several threads (0400)."""
+    import tempfile
+
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    with tempfile.TemporaryDirectory() as d:
+        save_file({"x": torch.zeros(1)}, f"{d}/x.safetensors")
+        with safe_open(f"{d}/x.safetensors", framework="pt", device="mps") as f:
+            f.get_slice("x")[...]
+
+
 def releasable_cache(index: int = 0) -> int:
     """Bytes torch's CUDA caching allocator holds in segments with nothing allocated: the driver
     counts them as used, but this process gets them back (``empty_cache``, or on the next

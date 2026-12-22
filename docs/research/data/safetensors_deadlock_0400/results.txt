@@ -1,0 +1,9 @@
+M1 8 GB, Python 3.14.0, torch 2.14.0, safetensors 0.8.0, transformers 5.17.0 (2026-12-23)
+
+repro.py <file with 4 bf16 weights of 64x64> cold|warm  (safetensors alone, 4 threads, switch interval 1 us)
+  cold: 9 of 10 hung (killed after 15 s)    warm (one read before the threads): 0 of 10 hung
+  without the short switch interval: 0 of 8 hung, cold or warm
+  safe_open(device="cpu") with 2 threads: 0 of 49 hung (another code path, not affected)
+
+memopro.load of a tiny GPT-2 with 16 threads reading first (tests/test_access.py, _THREADS_MEET)
+  before the fix: 8 of 8 hung (killed after 20 s)    after: 0 of 8 hung
